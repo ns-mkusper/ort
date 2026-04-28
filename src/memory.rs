@@ -495,6 +495,12 @@ impl MemoryInfo {
 
 	/// Returns the type of device (CPU/GPU) this memory is allocated on.
 	pub fn device_type(&self) -> DeviceType {
+		// Some older runtime builds expose a smaller OrtApi table than the one this crate was
+		// generated against. In that case, the MemoryInfoGetDeviceType slot may be absent/null.
+		// Fallback to CPU to avoid null-function-pointer crashes when running inference.
+		if crate::requested_api_version() < crate::MINOR_VERSION {
+			return DeviceType::CPU;
+		}
 		let mut raw: ort_sys::OrtMemoryInfoDeviceType = ort_sys::OrtMemoryInfoDeviceType::OrtMemoryInfoDeviceType_CPU;
 		ortsys![unsafe MemoryInfoGetDeviceType(self.ptr.as_ptr(), &mut raw)];
 		raw.into()

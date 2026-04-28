@@ -129,6 +129,14 @@ unsafe impl Send for ApiPointer {}
 unsafe impl Sync for ApiPointer {}
 
 static G_ORT_API: OnceLock<ApiPointer> = OnceLock::new();
+static G_ORT_REQUESTED_API_VERSION: OnceLock<u32> = OnceLock::new();
+
+/// Returns the API version requested from the loaded ONNX Runtime dynamic library.
+///
+/// When using a statically linked backend, this is equivalent to [`MINOR_VERSION`].
+pub fn requested_api_version() -> u32 {
+	*G_ORT_REQUESTED_API_VERSION.get_or_init(|| MINOR_VERSION)
+}
 
 /// Returns a reference to the global [`ort_sys::OrtApi`] object.
 ///
@@ -165,8 +173,8 @@ pub fn api() -> &'static ort_sys::OrtApi {
 
 				let lib_minor_version = version_string.split('.').nth(1).map_or(0, |x| x.parse::<u32>().unwrap_or(0));
 				match lib_minor_version.cmp(&MINOR_VERSION) {
-					Ordering::Less => panic!(
-						"ort {} is not compatible with the ONNX Runtime binary found at `{}`; expected GetVersionString to return '1.{MINOR_VERSION}.x', but got '{version_string}'",
+					Ordering::Less => crate::warn!(
+						"ort {} loaded an older ONNX Runtime binary at `{}`; expected 1.{MINOR_VERSION}.x, got '{version_string}'. Using backward-compatible API request.",
 						env!("CARGO_PKG_VERSION"),
 						dylib_path()
 					),
@@ -177,11 +185,18 @@ pub fn api() -> &'static ort_sys::OrtApi {
 					),
 					Ordering::Equal => {}
 				};
-				let api: *const ort_sys::OrtApi = ((*base).GetApi)(ort_sys::ORT_API_VERSION);
-				ApiPointer(NonNull::new(api.cast_mut()).expect("Failed to initialize ORT API"))
+				let requested_api_version: u32 = core::cmp::min(lib_minor_version, ort_sys::ORT_API_VERSION);
+				let _ = G_ORT_REQUESTED_API_VERSION.get_or_init(|| requested_api_version);
+				let api: *const ort_sys::OrtApi = ((*base).GetApi)(requested_api_version);
+				ApiPointer(NonNull::new(api.cast_mut()).unwrap_or_else(|| panic!(
+					"Failed to initialize ORT API (requested API version {}, runtime {})",
+					requested_api_version,
+					version_string
+				)))
 			}
 			#[cfg(not(feature = "load-dynamic"))]
 			unsafe {
+				let _ = G_ORT_REQUESTED_API_VERSION.get_or_init(|| ort_sys::ORT_API_VERSION);
 				let base: *const ort_sys::OrtApiBase = ort_sys::OrtGetApiBase();
 				assert!(!base.is_null());
 				let api: *const ort_sys::OrtApi = ((*base).GetApi)(ort_sys::ORT_API_VERSION);
@@ -267,7 +282,7 @@ macro_rules! ortsys {
 		unsafe { ($crate::api().$method)($($n),*) }
 	};
 	(@ort: unsafe $method:ident($($n:expr),*) as Result) => {
-		unsafe { $crate::error::status_to_result(($crate::api().$method)($($n),+)) }
+		unsafe { $crate::error::status_to_result(($crate::api().$method)($($n),*)) }
 	};
 	(@$api:ident: unsafe $method:ident($($n:expr),*)) => {
 		unsafe { ($crate::api::$api().unwrap().$method)($($n),+) }
